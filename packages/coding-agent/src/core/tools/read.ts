@@ -13,8 +13,14 @@ import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult
 
 const readSchema = Type.Object({
 	path: Type.String({ description: "Path to the file to read (relative or absolute)" }),
-	offset: Type.Optional(Type.Number({ description: "Line number to start reading from (1-indexed)" })),
-	limit: Type.Optional(Type.Number({ description: "Maximum number of lines to read" })),
+	offset: Type.Optional(
+		Type.Number({
+			description: "Line number to start reading from (1-indexed; fractions round down, values below 1 mean line 1)",
+		}),
+	),
+	limit: Type.Optional(
+		Type.Number({ description: "Maximum number of lines to read (fractions round down, values below 1 mean 1)" }),
+	),
 });
 
 export const readToolSystemPromptContribution = {
@@ -115,18 +121,7 @@ interface SelectedLines {
 	firstLineBytes: number;
 }
 
-/**
- * Whether a range can be streamed. Other values (fractional, negative limit) keep the whole-file path,
- * whose array slicing defines what they select, for example limit -1 as all lines but the last.
- */
-function isStreamableRange(offset: number | undefined, limit: number | undefined): boolean {
-	return (
-		(offset === undefined || Number.isInteger(offset)) &&
-		(limit === undefined || (Number.isInteger(limit) && limit >= 0))
-	);
-}
-
-/** Select lines from a whole file in memory: for operations without createReadStream and unusual ranges. */
+/** Select lines from a whole file in memory: for operations without createReadStream. */
 function selectLinesFromBuffer(buffer: Buffer, startLine: number, limit: number | undefined): SelectedLines {
 	const allLines = buffer.toString("utf-8").split("\n");
 	const endLine = limit === undefined ? undefined : Math.min(startLine + limit, allLines.length);
@@ -295,17 +290,19 @@ export function createReadToolDefinition(
 								}
 							} else {
 								// Read text content. Convert offset from 1-indexed input to 0-indexed line access.
-								const startLine = offset ? Math.max(0, offset - 1) : 0;
+								// Floor offset and clamp limit like ls, find and grep,
+								// so the continuation notice always has valid numbers.
+								const startLine = offset ? Math.max(0, Math.floor(offset) - 1) : 0;
+								const effectiveLimit = limit === undefined ? undefined : Math.max(1, Math.floor(limit) || 1);
 								const startLineDisplay = startLine + 1;
-								const { totalFileLines, truncation, firstLineBytes } =
-									ops.createReadStream && isStreamableRange(offset, limit)
-										? await selectLinesFromStream(
-												ops.createReadStream(absolutePath, { signal }),
-												startLine,
-												limit,
-												signal,
-											)
-										: selectLinesFromBuffer(await ops.readFile(absolutePath), startLine, limit);
+								const { totalFileLines, truncation, firstLineBytes } = ops.createReadStream
+									? await selectLinesFromStream(
+											ops.createReadStream(absolutePath, { signal }),
+											startLine,
+											effectiveLimit,
+											signal,
+										)
+									: selectLinesFromBuffer(await ops.readFile(absolutePath), startLine, effectiveLimit);
 								if (aborted) return;
 								// Check if offset is out of bounds.
 								if (startLine >= totalFileLines) {
@@ -313,7 +310,9 @@ export function createReadToolDefinition(
 								}
 								// A user-specified limit is honored before truncation.
 								const userLimitedLines =
-									limit === undefined ? undefined : Math.min(startLine + limit, totalFileLines) - startLine;
+									effectiveLimit === undefined
+										? undefined
+										: Math.min(startLine + effectiveLimit, totalFileLines) - startLine;
 								let outputText: string;
 								if (truncation.firstLineExceedsLimit) {
 									// First line alone exceeds the byte limit. Point the model at a bash fallback.

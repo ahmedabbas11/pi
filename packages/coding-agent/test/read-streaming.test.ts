@@ -38,11 +38,13 @@ function referenceRead(
 	textContent: string,
 	path: string,
 	offset: number | undefined,
-	limit: number | undefined,
+	rawLimit: number | undefined,
 ): { text: string; details: { truncation: TruncationResult } | undefined } {
 	const allLines = textContent.split("\n");
 	const totalFileLines = allLines.length;
-	const startLine = offset ? Math.max(0, offset - 1) : 0;
+	// #10380: offset is floored and limit clamped to at least 1, like ls, find and grep.
+	const limit = rawLimit === undefined ? undefined : Math.max(1, Math.floor(rawLimit) || 1);
+	const startLine = offset ? Math.max(0, Math.floor(offset) - 1) : 0;
 	const startLineDisplay = startLine + 1;
 	if (startLine >= allLines.length) {
 		throw new Error(`Offset ${offset} is beyond end of file (${allLines.length} lines total)`);
@@ -193,10 +195,9 @@ describe("read tool streaming", () => {
 		}
 	});
 
-	it("uses readFile for operations without createReadStream and for fractional or negative ranges", async () => {
+	it("uses readFile for operations without createReadStream", async () => {
 		const text = "one\ntwo\nthree\nfour";
 		const ops: ReadOperations = { readFile: async () => Buffer.from(text), access: async () => {} };
-		const withStream: ReadOperations = { ...streamingOps(Buffer.from(text), 1), readFile: ops.readFile };
 		for (const [offset, limit] of [
 			[undefined, undefined],
 			[2, 1],
@@ -204,13 +205,39 @@ describe("read tool streaming", () => {
 		] as const) {
 			expect(await readWith(ops, offset, limit)).toEqual(referenceOutcome(text, offset, limit));
 		}
-		// Array slicing defines these: limit -1 selects all lines but the last.
-		for (const [offset, limit] of [
-			[2.5, 1],
-			[undefined, -1],
-			[1, 1.5],
-		] as const) {
-			expect(await readWith(withStream, offset, limit)).toEqual(referenceOutcome(text, offset, limit));
+	});
+
+	// #10380
+	describe("normalizes offset and limit", () => {
+		const text = lines(100, (i) => `line ${i + 1}`);
+		const cases: { offset?: number; limit: number; first: string; count: number; next: number }[] = [
+			{ limit: -90, first: "line 1", count: 1, next: 2 },
+			{ limit: 0, first: "line 1", count: 1, next: 2 },
+			{ limit: 10.5, first: "line 1", count: 10, next: 11 },
+			{ limit: 0.5, first: "line 1", count: 1, next: 2 },
+			// NaN only reaches execute from SDK or codemode callers: JSON cannot carry it.
+			{ limit: Number.NaN, first: "line 1", count: 1, next: 2 },
+			{ offset: 2.5, limit: 1, first: "line 2", count: 1, next: 3 },
+			{ offset: 0, limit: 2, first: "line 1", count: 2, next: 3 },
+			{ offset: -3, limit: 2, first: "line 1", count: 2, next: 3 },
+		];
+		const variants: [string, ReadOperations][] = [
+			["with createReadStream", streamingOps(Buffer.from(text), 4096)],
+			["without createReadStream", { readFile: async () => Buffer.from(text), access: async () => {} }],
+		];
+		for (const [name, ops] of variants) {
+			it(name, async () => {
+				for (const { offset, limit, first, count, next } of cases) {
+					const label = `offset ${offset}, limit ${limit}`;
+					const result = await readWith(ops, offset, limit);
+					if ("error" in result) throw new Error(`${label}: ${result.error}`);
+					const [body] = result.text.split("\n\n[");
+					expect(body.split("\n"), label).toHaveLength(count);
+					expect(body.startsWith(first), label).toBe(true);
+					const offsets = [...result.text.matchAll(/offset=(\S+?) /g)].map((match) => match[1]);
+					expect(offsets, label).toEqual([String(next)]);
+				}
+			});
 		}
 	});
 
